@@ -1,0 +1,25 @@
+// A client for MySQL and MariaDB, over TCP, TLS and Unix sockets.
+module authentication { ar: استيثاق };
+module column { ar: عمود };
+module connection { ar: اتصال };
+module error { ar: أخطاء };
+module option { ar: خيارات };
+module packet { ar: حزم };
+module pool { ar: مجمع };
+module result { ar: نتائج };
+module rsa_oaep { ar: آر_إس_إيه_أو_إيه_إي_بي };
+module statement { ar: جمل_محضرة };
+module transaction { ar: معاملات };
+module transport { ar: ناقل };
+module value { ar: قيمة };
+module wire { ar: ترميز };
+
+عام استورد ماي_إس_كيو_إل.عمود;
+عام استورد ماي_إس_كيو_إل.اتصال;
+عام استورد ماي_إس_كيو_إل.أخطاء;
+عام استورد ماي_إس_كيو_إل.خيارات;
+عام استورد ماي_إس_كيو_إل.مجمع;
+عام استورد ماي_إس_كيو_إل.نتائج;
+عام استورد ماي_إس_كيو_إل.جمل_محضرة;
+عام استورد ماي_إس_كيو_إل.معاملات;
+عام استورد ماي_إس_كيو_إل.قيمة;

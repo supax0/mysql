@@ -1,0 +1,97 @@
+// Why a call failed.
+استورد المكتبة.نصوص.أعداد;
+استورد المكتبة.نصوص.من_بايتات;
+استورد المكتبة.شرائح.وصل;
+
+// What the server answered: its number, the five characters of SQLSTATE, and its words.
+@@اشتق(استنساخ)
+عام بنية خطأ_خادم_ماي_إس_كيو_إل { رمز: عدد، حالة: نص، رسالة: نص }
+
+نفذ خطأ_خادم_ماي_إس_كيو_إل {
+    عام عرف الرمز مرادف code(هذا: &الذات): عدد { أرجع هذا.رمز; }
+    عام عرف الحالة مرادف sql_state(هذا: &الذات): &نص { أرجع &هذا.حالة; }
+    عام عرف الرسالة مرادف message(هذا: &الذات): &نص { أرجع &هذا.رسالة; }
+}
+عام مرادف mysql_server_error = خطأ_خادم_ماي_إس_كيو_إل;
+
+@@اشتق(استنساخ)
+عام تعداد خطأ_ماي_إس_كيو_إل {
+    // The server refused the command. The connection stays usable.
+    رفض_الخادم بنوع خطأ_خادم_ماي_إس_كيو_إل،
+    مضيف_مجهول بنوع نص،
+    فشل_الاتصال بنوع عدد،
+    // The handshake failed, or the server is not the one it should be.
+    فشل_الحماية بنوع عدد،
+    شبكة بنوع عدد،
+    الاتصال_مغلق،
+    حزمة_غير_صالحة،
+    حزم_غير_متزامنة،
+    حزمة_أكبر_من_الحد،
+    بروتوكول_غير_مدعوم بنوع عدد،
+    الحماية_غير_مدعومة،
+    إضافة_دخول_غير_مدعومة بنوع نص،
+    // The server asks for the password itself, which has to be allowed first.
+    كلمة_مرور_مكشوفة،
+    مفتاح_عام_غير_صالح،
+    لا_بايتات_عشوائية،
+    // How many values the statement has, and how many were given.
+    عدد_قيم_مخالف بنوع (عدد، عدد)،
+    // The server asked for a file that the options do not name.
+    ملف_غير_مسموح بنوع نص،
+    ملف_غير_مقروء بنوع نص،
+    رابط_غير_صالح بنوع نص،
+    انتهت_مهلة_المجمع
+}
+
+نفذ خطأ_ماي_إس_كيو_إل {
+    عام عرف الرسالة مرادف message(هذا: &الذات): نص {
+        أرجع طابق *هذا مع
+        | خطأ_ماي_إس_كيو_إل.رفض_الخادم(الخطأ) -> صل_النصوص(&["error "، عدد_إلى_نص(الخطأ.رمز)، " ("، انسخ_نص(&الخطأ.حالة)، "): "، انسخ_نص(&الخطأ.رسالة)]، &"")
+        | خطأ_ماي_إس_كيو_إل.مضيف_مجهول(المضيف) -> صل_نصين(&"no address is known for the host: "، &المضيف)
+        | خطأ_ماي_إس_كيو_إل.فشل_الاتصال(الرمز) -> صل_نصين(&"the connection failed: "، &عدد_إلى_نص(الرمز))
+        | خطأ_ماي_إس_كيو_إل.فشل_الحماية(الرمز) -> صل_نصين(&"the protected connection failed: "، &عدد_إلى_نص(الرمز))
+        | خطأ_ماي_إس_كيو_إل.شبكة(الرمز) -> صل_نصين(&"the connection broke: "، &عدد_إلى_نص(الرمز))
+        | خطأ_ماي_إس_كيو_إل.الاتصال_مغلق -> "the connection is closed"
+        | خطأ_ماي_إس_كيو_إل.حزمة_غير_صالحة -> "the server sent an invalid packet"
+        | خطأ_ماي_إس_كيو_إل.حزم_غير_متزامنة -> "the packets are out of order"
+        | خطأ_ماي_إس_كيو_إل.حزمة_أكبر_من_الحد -> "the packet is larger than the limit"
+        | خطأ_ماي_إس_كيو_إل.بروتوكول_غير_مدعوم(الإصدار) -> صل_نصين(&"unsupported protocol version: "، &عدد_إلى_نص(الإصدار))
+        | خطأ_ماي_إس_كيو_إل.الحماية_غير_مدعومة -> "the server does not protect connections"
+        | خطأ_ماي_إس_كيو_إل.إضافة_دخول_غير_مدعومة(الاسم) -> صل_نصين(&"unsupported authentication plugin: "، &الاسم)
+        | خطأ_ماي_إس_كيو_إل.كلمة_مرور_مكشوفة -> "the server asks for the password in clear text, which the options do not allow"
+        | خطأ_ماي_إس_كيو_إل.مفتاح_عام_غير_صالح -> "the public key of the server is invalid"
+        | خطأ_ماي_إس_كيو_إل.لا_بايتات_عشوائية -> "no random bytes are available"
+        | خطأ_ماي_إس_كيو_إل.عدد_قيم_مخالف(المطلوب، المعطى) -> صل_النصوص(&["the statement has "، عدد_إلى_نص(المطلوب)، " parameters, and "، عدد_إلى_نص(المعطى)، " values were given"]، &"")
+        | خطأ_ماي_إس_كيو_إل.ملف_غير_مسموح(الاسم) -> صل_نصين(&"the server asked for a file that is not allowed: "، &الاسم)
+        | خطأ_ماي_إس_كيو_إل.ملف_غير_مقروء(الاسم) -> صل_نصين(&"the file cannot be read: "، &الاسم)
+        | خطأ_ماي_إس_كيو_إل.رابط_غير_صالح(السبب) -> صل_نصين(&"invalid connection URL: "، &السبب)
+        | خطأ_ماي_إس_كيو_إل.انتهت_مهلة_المجمع -> "no connection of the pool became free in time";
+    }
+
+    // The error of the server, when it was the server that refused.
+    عام عرف خطأ_الخادم مرادف server_error(هذا: &الذات): اختياري خطأ_خادم_ماي_إس_كيو_إل {
+        أرجع طابق *هذا مع | خطأ_ماي_إس_كيو_إل.رفض_الخادم(الخطأ) -> موجود(استنسخ(&الخطأ)) | _ -> لا_شيء;
+    }
+}
+
+عام مرادف mysql_error = خطأ_ماي_إس_كيو_إل;
+عام مرادف mysql_error.server = خطأ_ماي_إس_كيو_إل.رفض_الخادم;
+عام مرادف mysql_error.unknown_host = خطأ_ماي_إس_كيو_إل.مضيف_مجهول;
+عام مرادف mysql_error.connection_failed = خطأ_ماي_إس_كيو_إل.فشل_الاتصال;
+عام مرادف mysql_error.tls_failed = خطأ_ماي_إس_كيو_إل.فشل_الحماية;
+عام مرادف mysql_error.network = خطأ_ماي_إس_كيو_إل.شبكة;
+عام مرادف mysql_error.closed = خطأ_ماي_إس_كيو_إل.الاتصال_مغلق;
+عام مرادف mysql_error.malformed_packet = خطأ_ماي_إس_كيو_إل.حزمة_غير_صالحة;
+عام مرادف mysql_error.out_of_sync = خطأ_ماي_إس_كيو_إل.حزم_غير_متزامنة;
+عام مرادف mysql_error.packet_too_large = خطأ_ماي_إس_كيو_إل.حزمة_أكبر_من_الحد;
+عام مرادف mysql_error.unsupported_protocol = خطأ_ماي_إس_كيو_إل.بروتوكول_غير_مدعوم;
+عام مرادف mysql_error.tls_not_supported = خطأ_ماي_إس_كيو_إل.الحماية_غير_مدعومة;
+عام مرادف mysql_error.unsupported_plugin = خطأ_ماي_إس_كيو_إل.إضافة_دخول_غير_مدعومة;
+عام مرادف mysql_error.cleartext_password = خطأ_ماي_إس_كيو_إل.كلمة_مرور_مكشوفة;
+عام مرادف mysql_error.invalid_public_key = خطأ_ماي_إس_كيو_إل.مفتاح_عام_غير_صالح;
+عام مرادف mysql_error.no_random_bytes = خطأ_ماي_إس_كيو_إل.لا_بايتات_عشوائية;
+عام مرادف mysql_error.parameter_count = خطأ_ماي_إس_كيو_إل.عدد_قيم_مخالف;
+عام مرادف mysql_error.file_not_allowed = خطأ_ماي_إس_كيو_إل.ملف_غير_مسموح;
+عام مرادف mysql_error.file_not_readable = خطأ_ماي_إس_كيو_إل.ملف_غير_مقروء;
+عام مرادف mysql_error.invalid_url = خطأ_ماي_إس_كيو_إل.رابط_غير_صالح;
+عام مرادف mysql_error.pool_timeout = خطأ_ماي_إس_كيو_إل.انتهت_مهلة_المجمع;

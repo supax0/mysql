@@ -1,0 +1,530 @@
+// The client against a server in the same process that speaks version 10 of the
+// protocol: it takes a password with caching_sha2_password under an RSA key in
+// plain text, and with mysql_native_password over TLS. The key, the identities
+// and the roots were made by OpenSSL 3.0.13.
+import std.panicking;
+import std.env.environment;
+from std.path import join;
+import std.fs.read_file;
+import std.net.tcp;
+import std.net.socket_addr;
+import std.net.parser;
+import std.net.socket_names;
+import std.string.from_bytes;
+from std.thread.functions import spawn_value;
+from std.thread.join_handle import join_value, value_join_handle;
+import bigint.limbs;
+import crypto.bignum;
+import crypto.digest;
+import crypto.rsa;
+import tls.config;
+import tls.stream;
+import mysql;
+
+enum wire {
+    plain of tcp_stream,
+    secure of tls_stream,
+}
+
+def zeros(count: int): vector u8 {
+    let out: mutable vector u8 = [];
+    for _ in 0..count { append(out, 0); };
+    return out;
+}
+
+def part(bytes: &vector u8, start: int, end: int): vector u8 {
+    let out: mutable vector u8 = [];
+    for i in start..end { append(out, (*bytes)[i]); };
+    return out;
+}
+
+def add(out: &mutable vector u8, bytes: &vector u8): unit { for byte in bytes { append(*out, *byte); }; }
+
+def add_text(out: &mutable vector u8, text: string): unit {
+    let bytes: vector u8 = bytes_from_text(text);
+    add(out, &bytes);
+}
+
+// Exactly so many bytes, or fewer when the client has closed.
+def receive(from_client: &wire, count: int): vector u8 {
+    let buffer: mutable vector u8 = zeros(count);
+    let held: mutable int = 0;
+    while (held < count) {
+        let got: mutable int = -1;
+        match *from_client with
+        | wire.plain(stream) -> {
+            match tcp_read(&stream, &mutable buffer, held, count - held) with
+            | result.ok(size) -> { got := size; }
+            | result.err(_) -> { };
+        }
+        | wire.secure(stream) -> {
+            match tls_read(&stream, &mutable buffer, held, count - held) with
+            | result.ok(size) -> { got := size; }
+            | result.err(_) -> { };
+        };
+        assert(got >= 0);
+        if (got == 0) { return part(&buffer, 0, held); };
+        held := held + got;
+    }
+    return buffer;
+}
+
+def send(to_client: &wire, bytes: &vector u8): unit {
+    let count: int = length(*bytes) as int;
+    let sent: mutable int = 0;
+    while (sent < count) {
+        let gone: mutable int = 0;
+        match *to_client with
+        | wire.plain(stream) -> {
+            match tcp_write(&stream, bytes, sent, count - sent) with
+            | result.ok(size) -> { gone := size; }
+            | result.err(_) -> { };
+        }
+        | wire.secure(stream) -> {
+            match tls_write(&stream, bytes, sent, count - sent) with
+            | result.ok(size) -> { gone := size; }
+            | result.err(_) -> { };
+        };
+        assert(gone > 0);
+        sent := sent + gone;
+    }
+}
+
+def hang_up(client: wire): unit {
+    match client with
+    | wire.plain(stream) -> { match tcp_stream_close(stream) with | result.ok(_) -> { } | result.err(_) -> { }; }
+    | wire.secure(stream) -> { match tls_close(stream) with | result.ok(_) -> { } | result.err(_) -> { }; };
+}
+
+// The body of the packet that must have the given number.
+def next_packet(from_client: &wire, number: int): vector u8 {
+    let head: vector u8 = receive(from_client, 4);
+    assert(length(head) == 4 && (head[3] as int) == number);
+    return receive(from_client, (head[0] as int) + (head[1] as int) * 256 + (head[2] as int) * 65536);
+}
+
+def answer(to_client: &wire, number: int, body: &vector u8): unit {
+    let count: int = length(*body) as int;
+    let packet: mutable vector u8 = [(count & 255) as u8, ((count >> 8) & 255) as u8, 0, number as u8];
+    add(&mutable packet, body);
+    send(to_client, &packet);
+}
+
+def accept(to_client: &wire, number: int): unit {
+    let ok: vector u8 = [0, 0, 0, 2, 0, 0, 0];
+    answer(to_client, number, &ok);
+}
+
+def scramble(): vector u8 { return bytes_from_text("0123456789abcdefghij"); }
+
+// The capabilities are those of protocol 4.1 with plugins, plus CLIENT_SSL.
+def greeting(plugin: string, secure: bool): vector u8 {
+    let body: mutable vector u8 = [10];
+    add_text(&mutable body, "5.5.5-11.4.2-MariaDB\x00");
+    let thread_number: vector u8 = [7, 0, 0, 0];
+    add(&mutable body, &thread_number);
+    add(&mutable body, &part(&scramble(), 0, 8));
+    let settings: mutable vector u8 = [0, 9, 162, 45, 2, 0, 8, 0, 21, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    if (secure) { settings[2] := 170; };
+    add(&mutable body, &settings);
+    add(&mutable body, &part(&scramble(), 8, 20));
+    append(body, 0);
+    add_text(&mutable body, plugin);
+    return body;
+}
+
+def greet(to_client: &wire, plugin: string, secure: bool): unit { answer(to_client, 0, &greeting(plugin, secure)); }
+
+// The bytes, each combined with the byte of the mask at its place.
+def masked(bytes: &vector u8, mask: &vector u8): vector u8 {
+    let out: mutable vector u8 = [];
+    for i in 0..length(*bytes) { append(out, (*bytes)[i] ^ (*mask)[i]); };
+    return out;
+}
+
+def sha1(bytes: &vector u8): vector u8 { return hash_digest(خوارزمية_تجزئة.تجزئة_شا1(), bytes); }
+
+def sha256(bytes: &vector u8): vector u8 { return hash_digest(خوارزمية_تجزئة.تجزئة_شا256(), bytes); }
+
+def native_proof(): vector u8 {
+    let once: vector u8 = sha1(&bytes_from_text("pencil"));
+    let salted: mutable vector u8 = scramble();
+    add(&mutable salted, &sha1(&once));
+    return masked(&once, &sha1(&salted));
+}
+
+def sha2_proof(): vector u8 {
+    let once: vector u8 = sha256(&bytes_from_text("pencil"));
+    let salted: mutable vector u8 = sha256(&once);
+    add(&mutable salted, &scramble());
+    return masked(&once, &sha256(&salted));
+}
+
+// The user, the proof, the database and the plugin, after 32 bytes of settings.
+def check_login(login: &vector u8, proof: &vector u8, plugin: string): unit {
+    let expected: mutable vector u8 = bytes_from_text("reader\x00");
+    append(expected, length(*proof) as u8);
+    add(&mutable expected, proof);
+    add_text(&mutable expected, "books\x00");
+    add_text(&mutable expected, plugin);
+    assert(part(login, 32, length(*login) as int) == expected);
+}
+
+def fixture(name: string): vector u8 {
+    let base: mutable string = ".";
+    match get_environment_variable(&"SUPAX_MANIFEST_DIR") with | result.ok(option.some(folder)) -> { base := folder; } | _ -> { };
+    match read_bytes(&join(&join(&base, &"tests/fixtures"), &name)) with
+    | result.err(_) -> { panic("a fixture is missing"); }
+    | result.ok(bytes) -> { return bytes; };
+}
+
+// The message under the 1024-bit key of the fixtures (RFC 8017 7.1.2).
+def decrypted(text: &vector u8): vector u8 {
+    match montgomery_new(&fixture("login_modulus.bin")) with
+    | option.none -> { panic("no modulus"); }
+    | option.some(modulus) -> {
+        match bignum_from_bytes(text, 32) with
+        | option.none -> { panic("no number"); }
+        | option.some(number) -> {
+            let found: vector uint = modular_exponent(&number, &fixture("login_exponent.bin"), &modulus);
+            let encoded: vector u8 = bignum_to_bytes(&found, 128);
+            let hidden: vector u8 = part(&encoded, 21, 128);
+            let seed: vector u8 = masked(&part(&encoded, 1, 21), &mgf1(خوارزمية_تجزئة.تجزئة_شا1(), &hidden, 20));
+            let block: vector u8 = masked(&hidden, &mgf1(خوارزمية_تجزئة.تجزئة_شا1(), &seed, 107));
+            assert(encoded[0] == 0 && part(&block, 0, 20) == sha1(&zeros(0)));
+            let start: mutable int = 20;
+            while (block[start] == 0) { start := start + 1; }
+            assert(block[start] == 1);
+            return part(&block, start + 1, 107);
+        };
+    };
+}
+
+// The type is one of the protocol's numbers; no table, character set 45, no flags.
+def describe_column(client: &wire, number: int, name: string, type_number: u8): unit {
+    let column: mutable vector u8 = bytes_from_text("\x03def\x00\x00\x00");
+    append(column, length(name) as u8);
+    add_text(&mutable column, name);
+    let rest: vector u8 = [0, 12, 45, 0, 4, 0, 0, 0, type_number, 0, 0, 0, 0, 0];
+    add(&mutable column, &rest);
+    answer(client, number, &column);
+}
+
+def end_of_part(client: &wire, number: int): unit {
+    let end: vector u8 = [254, 0, 0, 2, 0];
+    answer(client, number, &end);
+}
+
+// One row of two text columns: "word" is قلم and "none" is null.
+def send_text_row(client: &wire): unit {
+    let count: vector u8 = [2];
+    answer(client, 1, &count);
+    describe_column(client, 2, "word", 253);
+    describe_column(client, 3, "none", 253);
+    end_of_part(client, 4);
+    let row: mutable vector u8 = bytes_from_text("\x06قلم");
+    append(row, 251);
+    answer(client, 5, &row);
+    end_of_part(client, 6);
+}
+
+// A statement of three values, whose one row holds -5, null and a time.
+def answer_statement(client: &wire): unit {
+    assert(from_bytes(&next_packet(client, 0)) == "\x16SELECT ?, ?, ?");
+    let prepared: vector u8 = [0, 9, 0, 0, 0, 3, 0, 3, 0, 0, 0, 0];
+    answer(client, 1, &prepared);
+    let number: mutable int = 2;
+    for _ in 0..2 {
+        for name in ["one", "two", "three"] { describe_column(client, number, name, 253); number := number + 1; };
+        end_of_part(client, number);
+        number := number + 1;
+    };
+    // Statement 9 once, the second value null; then the types and the values.
+    let expected: mutable vector u8 = [23, 9, 0, 0, 0, 0, 1, 0, 0, 0, 2, 1, 8, 0, 6, 0, 253, 0, 254, 255, 255, 255, 255, 255, 255, 255, 2];
+    add_text(&mutable expected, "ق");
+    assert(next_packet(client, 0) == expected);
+    let count: vector u8 = [3];
+    answer(client, 1, &count);
+    describe_column(client, 2, "small", 1);
+    describe_column(client, 3, "none", 3);
+    describe_column(client, 4, "span", 11);
+    end_of_part(client, 5);
+    let row: vector u8 = [0, 8, 251, 8, 1, 2, 0, 0, 0, 3, 4, 5];
+    answer(client, 6, &row);
+    end_of_part(client, 7);
+    let closing: vector u8 = [25, 9, 0, 0, 0];
+    assert(next_packet(client, 0) == closing);
+}
+
+// Each packet of the client is the number of a command and its text.
+def answer_queries(client: &wire): unit {
+    assert(from_bytes(&next_packet(client, 0)) == "\x03SELECT 1");
+    send_text_row(client);
+    assert(from_bytes(&next_packet(client, 0)) == "\x03SELEC");
+    let failure: mutable vector u8 = [255, 40, 4];
+    add_text(&mutable failure, "#42000syntax error");
+    answer(client, 1, &failure);
+    answer_statement(client);
+    assert(from_bytes(&next_packet(client, 0)) == "\x01");
+}
+
+// A server that has not seen this user yet asks for the password itself, which
+// the client sends under the server's public key.
+def talk_plain(client: &wire): unit {
+    greet(client, "caching_sha2_password\x00", false);
+    let login: vector u8 = next_packet(client, 1);
+    check_login(&login, &sha2_proof(), "caching_sha2_password\x00");
+    let whole_password: vector u8 = [1, 4];
+    answer(client, 2, &whole_password);
+    let key_request: vector u8 = [2];
+    assert(next_packet(client, 3) == key_request);
+    let key: mutable vector u8 = [1];
+    add(&mutable key, &fixture("login_key.pem"));
+    answer(client, 4, &key);
+    let password: vector u8 = bytes_from_text("pencil\x00");
+    assert(decrypted(&next_packet(client, 5)) == masked(&password, &scramble()));
+    accept(client, 6);
+    answer_queries(client);
+}
+
+def talk_secure(stream: tcp_stream, identity: string): int {
+    let first: wire = wire.plain(stream);
+    greet(&first, "mysql_native_password\x00", true);
+    // The request for TLS is the settings alone.
+    assert(length(next_packet(&first, 1)) == 32);
+    match first with
+    | wire.secure(_) -> { return -1; }
+    | wire.plain(plain) -> {
+        match tls_server_accept(plain, &tls_server_config_new(tls_server_identity_pkcs12(fixture(identity), &"sultanc-test"))) with
+        | result.err(error) -> { return error; }
+        | result.ok(accepted) -> {
+            let client: wire = wire.secure(accepted);
+            let login: vector u8 = next_packet(&client, 2);
+            check_login(&login, &native_proof(), "mysql_native_password\x00");
+            accept(&client, 3);
+            answer_queries(&client);
+            hang_up(client);
+            return 0;
+        };
+    };
+}
+
+// Takes the login and one query, and sends the packets. A client that leaves instead of its login is well.
+def talk_broken(client: &wire, packets: &vector vector u8): unit {
+    greet(client, "mysql_native_password\x00", false);
+    let head: vector u8 = receive(client, 4);
+    if (length(head) < 4) { return; };
+    let _login: vector u8 = receive(client, (head[0] as int) + (head[1] as int) * 256);
+    accept(client, 2);
+    let _query: vector u8 = next_packet(client, 0);
+    let number: mutable int = 1;
+    for packet in packets { answer(client, number, packet); number := number + 1; };
+}
+
+// A server without an identity speaks in plain text, and with packets sends those and no more; with
+// the identity "none" it sends them from its greeting on, without waiting for the client's.
+def serve(listener: tcp_listener, identity: string, packets: vector vector u8): int {
+    match tcp_accept(&listener) with
+    | result.err(_) -> { return -1; }
+    | result.ok(stream) -> {
+        if (length(identity) > 4) { return talk_secure(stream, identity); };
+        let client: wire = wire.plain(stream);
+        if (identity == "none") {
+            for i in 0..length(packets) { answer(&client, 2 * (i as int), &packets[i]); };
+            hang_up(client);
+            return 0;
+        };
+        if (length(packets) > 0) { talk_broken(&client, &packets); } else { talk_plain(&client); };
+        hang_up(client);
+        return 0;
+    };
+}
+
+// Connects a client to a server of one connection; the server's result.
+def with_server(identity: string, packets: vector vector u8, client: fn(int): unit): int {
+    match parse_socket_addr(&"127.0.0.1:0") with
+    | result.err(_) -> { panic("no address"); }
+    | result.ok(any_port) -> {
+        match tcp_bind(&any_port, 1) with
+        | result.err(_) -> { panic("no listener"); }
+        | result.ok(listener) -> {
+            match tcp_listener_local_addr(&listener) with
+            | result.err(_) -> { panic("no address"); }
+            | result.ok(address) -> {
+                match spawn_value(fn(): int -> serve(listener, identity, packets)) with
+                | result.err(_) -> { panic("no thread"); }
+                | result.ok(started) -> {
+                    let running: mutable value_join_handle<int> = started;
+                    client(socket_addr_port(&address) as int);
+                    match join_value(&mutable running) with
+                    | option.some(status) -> { return status; }
+                    | option.none -> { panic("the server stopped"); };
+                };
+            };
+        };
+    };
+}
+
+def options(port: int): mysql_options {
+    let out: mutable mysql_options = mysql_options_new(&"localhost", &"reader", &"pencil");
+    out.set_port(port);
+    out.set_database(&"books");
+    return out;
+}
+
+def opened(chosen: mysql_options): mysql_connection {
+    match mysql_connect(chosen) with
+    | result.ok(connection) -> { return connection; }
+    | result.err(error) -> { panic(error.message()); };
+}
+
+def refused(chosen: mysql_options): bool {
+    return match mysql_connect(chosen) with | result.err(mysql_error.tls_failed(_)) -> true | _ -> false;
+}
+
+def rows_of(answer: result mysql_result, mysql_error): mysql_result {
+    match answer with
+    | result.ok(rows) -> { return rows; }
+    | result.err(error) -> { panic(error.message()); };
+}
+
+def text_of(value: &mysql_value): string { return match value.as_text() with | option.some(text) -> text | option.none -> ""; }
+
+def number_of(value: &mysql_value): int { return match value.as_int() with | option.some(number) -> number | option.none -> 0; }
+
+def use_connection(connection: &mutable mysql_connection): unit {
+    assert(connection.connection_id() == 7 && *connection.server_version() == "11.4.2-MariaDB");
+    let found: mysql_result = rows_of(connection.query(&"SELECT 1"));
+    assert(length(*found.rows()) == 1 && length(*found.columns()) == 2);
+    match found.first() with
+    | option.none -> { panic("no row"); }
+    | option.some(row) -> {
+        assert(text_of(&row.at(0)) == "قلم" && row.at(1).is_null());
+        assert(match row.get(&"word") with | option.some(_) -> true | option.none -> false);
+        assert(match row.get(&"other") with | option.some(_) -> false | option.none -> true);
+    };
+    match connection.query(&"SELEC") with
+    | result.err(mysql_error.server(error)) -> {
+        assert(error.code() == 1064 && *error.sql_state() == "42000" && *error.message() == "syntax error");
+    }
+    | _ -> { assert(false); };
+    match connection.prepare(&"SELECT ?, ?, ?") with
+    | result.err(error) -> { panic(error.message()); }
+    | result.ok(statement) -> {
+        assert(statement.parameter_count() == 3);
+        assert(match connection.execute_statement(&statement, &[]) with | result.err(mysql_error.parameter_count(_, _)) -> true | _ -> false);
+        let values: vector mysql_value = [mysql_value.integer(-2), mysql_value.null_value(), mysql_text(&"ق")];
+        match rows_of(connection.execute_statement(&statement, &values)).first() with
+        | option.none -> { panic("no row"); }
+        | option.some(row) -> {
+            assert(number_of(&row.at(0)) == -5 && row.at(1).is_null());
+            match row.at(2).as_time() with
+            | option.some(span) -> { assert(span.text() == "-51:04:05"); }
+            | option.none -> { assert(false); };
+        };
+        assert(match connection.close_statement(statement) with | result.ok(_) -> true | result.err(_) -> false);
+    };
+    assert(connection.quote(&mysql_text(&"it's")) == "'it\\'s'");
+}
+
+def ask_plain(port: int): unit {
+    let connection: mutable mysql_connection = opened(options(port));
+    assert(!connection.is_encrypted());
+    use_connection(&mutable connection);
+    connection.close();
+    assert(connection.is_closed());
+    assert(match connection.query(&"SELECT 1") with | result.err(mysql_error.closed) -> true | _ -> false);
+}
+
+@@test
+def a_password_opens_a_connection(): unit {
+    assert(with_server("", [], ask_plain) == 0);
+}
+
+def trusting(port: int, root: string, checks: mysql_tls): mysql_options {
+    let out: mutable mysql_options = options(port);
+    out.set_tls(checks);
+    out.add_trust_root(fixture(root));
+    return out;
+}
+
+def ask_secure(port: int): unit {
+    let connection: mutable mysql_connection = opened(trusting(port, "root.der", mysql_tls.verify_identity()));
+    assert(connection.is_encrypted());
+    use_connection(&mutable connection);
+    connection.close();
+}
+
+// The identity other_server.p12 is example.org's, under other_root.der.
+def ask_by_name(port: int): unit { assert(refused(trusting(port, "other_root.der", mysql_tls.verify_identity()))); }
+
+def ask_by_root(port: int): unit {
+    let connection: mutable mysql_connection = opened(trusting(port, "other_root.der", mysql_tls.verify_ca()));
+    use_connection(&mutable connection);
+    connection.close();
+}
+
+def ask_by_wrong_root(port: int): unit { assert(refused(trusting(port, "other_root.der", mysql_tls.verify_ca()))); }
+
+@@test
+def tls_reaches_only_the_named_server(): unit {
+    assert(with_server("server_ec.p12", [], ask_secure) == 0);
+    assert(with_server("other_server.p12", [], ask_by_name) < 0);
+}
+
+@@test
+def tls_may_check_the_certificate_alone(): unit {
+    assert(with_server("other_server.p12", [], ask_by_root) == 0);
+    assert(with_server("server_ec.p12", [], ask_by_wrong_root) < 0);
+}
+
+def ask_plain_with_tls(port: int): unit {
+    let chosen: mutable mysql_options = options(port);
+    chosen.set_tls(mysql_tls.required());
+    assert(match mysql_connect(chosen) with | result.err(mysql_error.tls_not_supported) -> true | _ -> false);
+}
+
+@@test
+def tls_that_is_missing_is_an_error(): unit { assert(with_server("", [[0]], ask_plain_with_tls) == 0); }
+
+def expect_error(port: int): unit {
+    let connection: mutable mysql_connection = opened(options(port));
+    assert(match connection.query(&"SELECT 1") with | result.err(_) -> true | result.ok(_) -> false);
+}
+
+@@test
+def answers_that_are_cut_short_are_errors(): unit {
+    // An acceptance, a refusal, a count of columns and a column that stop early.
+    let count: vector u8 = [1];
+    let answers: vector vector vector u8 = [
+        [[0]], [[0, 253, 1]], [[255]], [[255, 40]], [[252, 1]], [[1]], [count, [3, 100, 101]], [[251, 47, 120]]
+    ];
+    for packets in answers { assert(with_server("", packets, expect_error) == 0); };
+}
+
+def expect_no_connection(port: int): unit {
+    assert(match mysql_connect(options(port)) with | result.err(_) -> true | result.ok(_) -> false);
+}
+
+@@test
+def a_greeting_cut_short_is_an_error(): unit {
+    let whole: vector u8 = greeting("mysql_native_password\x00", false);
+    for size in 0..length(whole) { assert(with_server("none", [part(&whole, 0, size as int)], expect_no_connection) == 0); };
+    // A refusal, another version, another plugin with a short challenge, and more data that is not asked for.
+    let start: vector u8 = [255, 16, 4];
+    let version: vector u8 = [9, 0];
+    assert(with_server("none", [start], expect_no_connection) == 0);
+    assert(with_server("none", [version], expect_no_connection) == 0);
+    let replies: vector vector u8 = [[254], [254, 97, 0, 1], [1], [1, 4], [1, 9], [2, 0], []];
+    for reply in &replies {
+        assert(with_server("none", [clone(&whole), clone(reply)], expect_no_connection) == 0);
+    };
+}
+
+@@test
+def an_address_gives_the_options(): unit {
+    assert(match mysql_options_from_url(&"mysql://reader:p%40ss@localhost:3307/books?ssl-mode=VERIFY_CA") with | result.ok(_) -> true | result.err(_) -> false);
+    for wrong in ["", "http://localhost", "mysql://localhost:port", "mysql://localhost/books?unknown=1"] {
+        assert(match mysql_options_from_url(&wrong) with | result.err(mysql_error.invalid_url(_)) -> true | _ -> false);
+    };
+}

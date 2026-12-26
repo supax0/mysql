@@ -1,0 +1,21 @@
+[package]
+name = "mysql"
+version = "0.1.2"
+description = "MySQL and MariaDB client with Arabic and English names"
+license = "MIT"
+repository = "https://github.com/supax0/mysql"
+
+[package.names]
+ar = "ماي_إس_كيو_إل"
+
+[dependencies]
+bigint = "0.1.2"
+checksum = "0.1.2"
+compression = "0.1.2"
+crypto = "0.1.2"
+data_encoding = "0.1.2"
+tls = "0.1.2"
+uri = "0.1.2"
+
+[lib]
+path = "src/mysql.sn"
